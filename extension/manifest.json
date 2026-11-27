@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Web LLM Bridge (Gemini Direct RPC)",
+  "version": "0.3.0",
+  "description": "纯接口直调本机已登录的 Gemini 网页版后端并桥接为标准 OpenAI /v1 API (127.0.0.1:8799)，无需打开网页标签页",
+  "permissions": ["storage", "alarms", "declarativeNetRequest"],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:8799/*"
+  ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "gemini_rpc_headers",
+        "enabled": true,
+        "path": "rules.json"
+      }
+    ]
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Web LLM Bridge",
+    "default_popup": "popup.html"
+  }
+}

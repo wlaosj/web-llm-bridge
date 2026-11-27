@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Web LLM Bridge</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      width: 316px;
+      background: #F6F8FA;
+      color: #1F2328;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+      padding: 14px;
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .title { font-size: 14px; font-weight: 700; color: #0F172A; }
+    .sub { font-size: 11px; color: #64748B; margin-top: 2px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid #E2E8F0;
+      background: #FFFFFF;
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #94A3B8; }
+    .pill.ok { color: #15803D; border-color: #BBF7D0; background: #F0FDF4; }
+    .pill.ok .dot { background: #16A34A; }
+    .pill.err { color: #B91C1C; border-color: #FECACA; background: #FEF2F2; }
+    .pill.err .dot { background: #DC2626; }
+    .card {
+      background: #FFFFFF;
+      border: 1px solid #E2E8F0;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 0;
+    }
+    .label { color: #64748B; font-size: 12px; }
+    .val { color: #0F172A; font-weight: 600; font-size: 12px; font-family: ui-monospace, Menlo, monospace; }
+    .err-box {
+      display: none;
+      margin-top: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: #FEF2F2;
+      border: 1px solid #FECACA;
+      color: #B91C1C;
+      font-size: 11.5px;
+      word-break: break-word;
+    }
+    .actions { display: flex; gap: 8px; }
+    button {
+      flex: 1;
+      height: 32px;
+      border-radius: 8px;
+      border: 1px solid #CBD5E1;
+      background: #FFFFFF;
+      color: #0F172A;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #0F172A;
+      color: #FFFFFF;
+      border-color: #0F172A;
+    }
+    button:hover { opacity: 0.9; }
+    label.switch {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      padding: 4px 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="title">Web LLM Bridge</div>
+      <div class="sub">纯接口直调 · 无需打开网页标签</div>
+    </div>
+    <div id="statusPill" class="pill"><span class="dot"></span><span id="statusText">检测中</span></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span class="label">本地网关</span>
+      <span class="val">127.0.0.1:8799/v1</span>
+    </div>
+    <div class="row">
+      <span class="label">Gemini 凭证</span>
+      <span id="tokenStatus" class="val">检测中</span>
+    </div>
+    <div class="row">
+      <span class="label">累计中转请求</span>
+      <span id="reqCount" class="val">0</span>
+    </div>
+    <div class="row">
+      <span class="label">滚动会话轮次</span>
+      <span id="turnCount" class="val">0 / 15</span>
+    </div>
+    <div id="errBox" class="err-box"></div>
+  </div>
+
+  <div class="card">
+    <label class="switch">
+      <span class="label" style="color:#0F172A;font-weight:500;">轮换时自动清理历史会话</span>
+      <input id="chkClean" type="checkbox" checked />
+    </label>
+    <label class="switch">
+      <span class="label" style="color:#0F172A;font-weight:500;">每轮无状态（发完即焚）</span>
+      <input id="chkStateless" type="checkbox" />
+    </label>
+  </div>
+
+  <div class="actions">
+    <button id="btnCopy" class="primary">复制 API 地址</button>
+    <button id="btnRefresh">刷新凭证</button>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
