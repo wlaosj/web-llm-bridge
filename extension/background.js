@@ -472,6 +472,14 @@ async function runDirectStream(requestId, promptText, newChat, retried = false, 
   let latestRid = rollingCtx.rid;
   let latestRcid = rollingCtx.rcid;
 
+  const stripGeminiInternalArtifacts = (raw) => {
+    if (!raw) return "";
+    return raw
+      .replace(/\n*https?:\/\/googleusercontent\.com\/(?:lmdx_content|immersive_entry_chip|youtube_content|image_generation_content)\/[^\s)\]]*/gi, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trimEnd();
+  };
+
   const processLine = (line) => {
     const upd = extractFrameUpdate(line);
     if (!upd) return;
@@ -479,7 +487,7 @@ async function runDirectStream(requestId, promptText, newChat, retried = false, 
     if (upd.rid) latestRid = upd.rid;
     if (upd.rcid) latestRcid = upd.rcid;
 
-    const cur = upd.text || "";
+    const cur = stripGeminiInternalArtifacts(upd.text || "");
     if (!cur || cur === lastSentText) return;
 
     if (cur.startsWith(lastSentText)) {

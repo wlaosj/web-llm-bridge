@@ -183,6 +183,19 @@ _TOOL_REFUSAL_RE = re.compile(
 )
 
 
+_WEB_ARTIFACT_RE = re.compile(
+    r"\n*https?://googleusercontent\.com/(?:lmdx_content|immersive_entry_chip|youtube_content|image_generation_content)/[^\s)\]]*",
+    re.IGNORECASE,
+)
+
+
+def _strip_web_artifacts(text: str) -> str:
+    if not text or "googleusercontent.com/" not in text:
+        return text
+    cleaned = _WEB_ARTIFACT_RE.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).rstrip()
+
+
 def _is_tool_refusal_hallucination(text: str) -> bool:
     if not text or TOOL_START in text:
         return False
@@ -665,7 +678,7 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
 
                         etype = ev.get("type")
                         if etype == "delta":
-                            delta = str(ev.get("text") or "")
+                            delta = _strip_web_artifacts(str(ev.get("text") or ""))
                             if not delta:
                                 continue
                             full_collected.append(delta)
@@ -718,7 +731,7 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                                             }
                                             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                         elif etype == "done":
-                            raw_full = "".join(full_collected) or str(ev.get("full_text") or "")
+                            raw_full = _strip_web_artifacts("".join(full_collected) or str(ev.get("full_text") or ""))
                             if has_tools:
                                 clean_resp, parsed_calls = _parse_tool_calls(raw_full)
                                 if not parsed_calls and not emitted_any and not retried and _is_tool_refusal_hallucination(raw_full):
@@ -869,7 +882,7 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                     parts.append(str(ev.get("text") or ""))
                 elif etype == "done":
                     full_from_done = str(ev.get("full_text") or "")
-                    final_text = "".join(parts).strip() or full_from_done.strip()
+                    final_text = _strip_web_artifacts("".join(parts).strip() or full_from_done.strip())
                     if has_tools and not retried:
                         _, pre_calls = _parse_tool_calls(final_text)
                         if not pre_calls and _is_tool_refusal_hallucination(final_text):
@@ -1137,7 +1150,7 @@ async def anthropic_messages(req: AnthropicMessagesRequest, raw_req: Request):
                         parts.append(str(ev.get("text") or ""))
                     elif etype == "done":
                         full_from_done = str(ev.get("full_text") or "")
-                        result_text = "".join(parts).strip() or full_from_done.strip()
+                        result_text = _strip_web_artifacts("".join(parts).strip() or full_from_done.strip())
                         if has_tools and not retried:
                             _, pre_calls = _parse_tool_calls(result_text)
                             if not pre_calls and _is_tool_refusal_hallucination(result_text):
