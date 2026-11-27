@@ -26,5 +26,28 @@
       "urlFilter": "||gemini.google.com/_/BardChatUi/",
       "resourceTypes": ["xmlhttprequest", "other"]
     }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "Origin",
+          "operation": "set",
+          "value": "https://gemini.google.com"
+        },
+        {
+          "header": "Referer",
+          "operation": "set",
+          "value": "https://gemini.google.com/"
+        }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||content-push.googleapis.com/",
+      "resourceTypes": ["xmlhttprequest", "other"]
+    }
   }
 ]

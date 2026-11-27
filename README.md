@@ -10,9 +10,9 @@
 
 ## 核心特性
 
-- **标准 OpenAI 协议兼容**：提供 `/v1/chat/completions`（支持 SSE 流式与非流式输出）及 `/v1/models`。
-- **免开网页标签页**：Chrome MV3 扩展后台直调已登录会话，支持 `gemini-web`（复用滚动会话）与 `gemini-web-fresh`（每次新建会话）。
-- **工具调用协议桥接**：内置 `<<<TOOL_CALL>>>` 结构化工具调用解析与透传，可直接配合 Hermes Agent、OpenAI SDK 等客户端使用。
+- **标准 OpenAI 与 Anthropic 协议兼容**：同时提供 OpenAI `/v1/chat/completions`、`/v1/models` 以及 Anthropic `/v1/messages`（支持直接配置给 Claude Code CLI，无需额外转换网关）。
+- **免开网页标签页**：Chrome MV3 扩展后台直调已登录会话，统一暴露标准模型 `gemini-web`（会话复用与强制轮换完全由浏览器扩展控制）。
+- **多模态图片与工具调用**：支持 OpenAI `image_url`（base64 / HTTP 图片 URL）以及 `<<<TOOL_CALL>>>` 结构化工具调用解析与透传，可直接配合 Hermes Agent、OpenAI SDK 等客户端使用。
 - **200K 上下文元数据声明**：`/v1/models` 返回 `context_length: 200000` 与 `max_model_len: 200000`，兼容客户端前置校验。
 - **macOS 菜单栏客户端（可选）**：原生 SwiftUI 菜单栏应用，支持一键启停服务、查看连接状态、复制扩展路径与开机自启。
 
@@ -97,7 +97,7 @@ cd macos
 
 ## 当前限制与注意事项
 
-- **仅支持文本与工具调用**：多模态图片内容目前尚未适配转发。
+- **支持文本、图片与工具调用**：支持标准 `image_url`（每次提取最新用户消息中的最多 4 张图片）与工具调用；视频、音频等其他附件暂未适配。
 - **单用户串行**：服务内部通过请求锁串行调度，仅供个人本地低频开发测试。
 
 ## License

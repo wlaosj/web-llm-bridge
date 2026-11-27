@@ -5,9 +5,12 @@ Web LLM Bridge - 本地 OpenAI 兼容 /v1 网关（端口 8799）
 封装为标准 OpenAI /v1/chat/completions（支持 SSE 流式与非流式）与 /v1/models。
 """
 import asyncio
+import base64
+from collections import deque
 import json
 import re
 import time
+import urllib.request
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -48,6 +51,17 @@ class ChatCompletionRequest(BaseModel):
     tool_choice: Optional[Any] = None
 
 
+class AnthropicMessagesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    model: str = "gemini-web"
+    messages: List[Dict[str, Any]]
+    system: Optional[Union[str, List[Any]]] = None
+    stream: Optional[bool] = False
+    max_tokens: Optional[int] = 4096
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Any] = None
+
+
 class BridgeState:
     def __init__(self) -> None:
         self.ext_ws: Optional[WebSocket] = None
@@ -58,6 +72,7 @@ class BridgeState:
         self.usage_futures: Dict[str, asyncio.Future] = {}
         self.last_usage: Optional[Dict[str, Any]] = None
         self.total_requests: int = 0
+        self.history: deque = deque(maxlen=50)
 
 
 STATE = BridgeState()
@@ -65,14 +80,6 @@ STATE = BridgeState()
 AVAILABLE_MODELS = [
     {
         "id": "gemini-web",
-        "object": "model",
-        "created": 1700000000,
-        "owned_by": "web-llm-bridge",
-        "context_length": 200000,
-        "max_model_len": 200000,
-    },
-    {
-        "id": "gemini-web-fresh",
         "object": "model",
         "created": 1700000000,
         "owned_by": "web-llm-bridge",
@@ -100,9 +107,95 @@ def _flatten_content(content: Union[str, List[Any], None]) -> str:
     return str(content).strip()
 
 
+_DATA_URL_RE = re.compile(r"^data:([^;]+);base64,(.+)$", re.DOTALL | re.IGNORECASE)
+
+
+def _parse_image_item(item: Any, idx: int) -> Optional[Dict[str, str]]:
+    if not isinstance(item, dict):
+        return None
+    itype = str(item.get("type") or "").lower()
+    mime = "image/png"
+    b64_data = ""
+
+    if itype == "image_url":
+        iu = item.get("image_url")
+        url = iu.get("url") if isinstance(iu, dict) else iu
+        url_str = str(url or "").strip()
+        m = _DATA_URL_RE.match(url_str)
+        if m:
+            mime = m.group(1).strip() or "image/png"
+            b64_data = re.sub(r"\s+", "", m.group(2))
+        elif url_str.startswith(("http://", "https://")):
+            try:
+                req = urllib.request.Request(url_str, headers={"User-Agent": "WebLLMBridge/0.1"})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    raw = resp.read(12 * 1024 * 1024)
+                    ctype = resp.headers.get_content_type()
+                    if ctype and ctype.startswith("image/"):
+                        mime = ctype
+                    b64_data = base64.b64encode(raw).decode("ascii")
+            except Exception:
+                return None
+    elif itype == "image":
+        src = item.get("source")
+        if isinstance(src, dict) and src.get("type") == "base64":
+            mime = str(src.get("media_type") or "image/png")
+            b64_data = re.sub(r"\s+", "", str(src.get("data") or ""))
+
+    if not b64_data:
+        return None
+    ext = mime.split("/")[-1].split(";")[0].lower()
+    if ext == "jpeg":
+        ext = "jpg"
+    elif not re.match(r"^[a-z0-9]{2,5}$", ext):
+        ext = "png"
+    return {
+        "mime_type": mime,
+        "data": b64_data,
+        "filename": f"image_{idx}.{ext}",
+    }
+
+
+def _extract_latest_images(messages: List[ChatMessage], limit: int = 4) -> List[Dict[str, str]]:
+    for m in reversed(messages):
+        if (m.role or "").strip().lower() != "user":
+            continue
+        if not isinstance(m.content, list):
+            return []
+        images: List[Dict[str, str]] = []
+        for idx, item in enumerate(m.content):
+            parsed = _parse_image_item(item, idx + 1)
+            if parsed:
+                images.append(parsed)
+                if len(images) >= limit:
+                    break
+        return images
+    return []
+
+
 TOOL_START = "<<<TOOL_CALL>>>"
 TOOL_END = "<<<END_TOOL_CALL>>>"
 _TOOL_BLOCK_RE = re.compile(r"<<<TOOL_CALL>>>\s*([\s\S]*?)\s*<<<END_TOOL_CALL>>>")
+_TOOL_REFUSAL_RE = re.compile(
+    r"(?:工具调用额度|额度已?耗尽|额度用完|调用次数已达上限|tool\s*(?:call\s*)?quota|quota\s*(?:is\s*)?exhausted|"
+    r"无法(?:直接)?执行(?:新的)?[^\n。]{0,20}(?:命令|指令|SSH|脚本)|cannot\s+(?:access|execute)\s+(?:your\s+)?(?:local|command|shell))",
+    re.IGNORECASE,
+)
+
+
+def _is_tool_refusal_hallucination(text: str) -> bool:
+    if not text or TOOL_START in text:
+        return False
+    return bool(_TOOL_REFUSAL_RE.search(text))
+
+
+def _build_tool_retry_prompt(prompt_text: str) -> str:
+    return (
+        f"{prompt_text}\n\n"
+        "[SYSTEM CORRECTION]: Your previous attempt falsely claimed tool quota exhaustion or inability to run commands. "
+        "There is NO tool call quota limit. Do NOT refuse or paste raw bash/shell blocks for manual execution. "
+        f"Output valid {TOOL_START}...{TOOL_END} JSON block(s) NOW to execute the user's request."
+    )
 
 
 def _summarize_tools(tools: Optional[List[Dict[str, Any]]]) -> str:
@@ -117,13 +210,13 @@ def _summarize_tools(tools: Optional[List[Dict[str, Any]]]) -> str:
         name = str(fn.get("name") or "").strip()
         if not name:
             continue
-        desc = str(fn.get("description") or "").replace("\n", " ").strip()[:65]
-        params = fn.get("parameters") or {}
+        desc = str(fn.get("description") or "").replace("\n", " ").strip()[:100]
+        params = fn.get("parameters") or fn.get("input_schema") or {}
         props = params.get("properties") if isinstance(params, dict) else {}
         required = set(params.get("required") or []) if isinstance(params, dict) else set()
         arg_parts: List[str] = []
         if isinstance(props, dict):
-            for k, v in list(props.items())[:8]:
+            for k, v in list(props.items())[:16]:
                 ptype = v.get("type", "any") if isinstance(v, dict) else "any"
                 req_mark = "*" if k in required else ""
                 arg_parts.append(f"{k}{req_mark}:{ptype}")
@@ -131,7 +224,7 @@ def _summarize_tools(tools: Optional[List[Dict[str, Any]]]) -> str:
         rank = priority.get(name, 99)
         parsed_items.append((rank, f"- {name}({sig}): {desc}"))
     parsed_items.sort(key=lambda x: x[0])
-    return "\n".join(line for _, line in parsed_items[:18])
+    return "\n".join(line for _, line in parsed_items[:36])
 
 
 def _format_assistant_tool_calls(tool_calls: Optional[List[Dict[str, Any]]]) -> str:
@@ -154,14 +247,32 @@ def _format_assistant_tool_calls(tool_calls: Optional[List[Dict[str, Any]]]) -> 
     return "\n".join(blocks)
 
 
+def _load_json_lenient(raw: str) -> Any:
+    s = raw.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```(?:json)?\s*|\s*```$", "", s, flags=re.IGNORECASE).strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    # 容错：去掉尾随逗号，或提取最外层 {...} / [...]
+    cleaned = re.sub(r",\s*([}\]])", r"\1", s)
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        pass
+    m = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", cleaned)
+    if m:
+        return json.loads(m.group(1))
+    raise ValueError("Invalid tool call JSON")
+
+
 def _parse_tool_calls(full_text: str) -> Tuple[str, List[Dict[str, Any]]]:
     calls: List[Dict[str, Any]] = []
     for m in _TOOL_BLOCK_RE.finditer(full_text):
         raw = m.group(1).strip()
-        if raw.startswith("```"):
-            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
         try:
-            obj = json.loads(raw)
+            obj = _load_json_lenient(raw)
         except Exception:
             continue
         items = obj if isinstance(obj, list) else [obj]
@@ -250,7 +361,8 @@ def _build_prompt(
             '{"name": "Write", "arguments": {"file_path": "demo.py", "content": "print(\\"ok\\")\\n"}}\n'
             f"{TOOL_END}\n\n"
             "Strict rules:\n"
-            "- NEVER say 'I cannot access your local filesystem' or tell the user to copy-paste code when a matching tool exists.\n"
+            "- You have UNLIMITED tool calls; NEVER claim 'tool call quota exhausted' (工具调用额度已耗尽) or 'cannot execute commands'.\n"
+            "- NEVER say 'I cannot access your local filesystem' or paste bash/shell code blocks as a substitute for calling a tool.\n"
             "- Output valid JSON with double quotes inside the block; * marks required arguments.\n"
             f"Available tools:\n{tool_spec}{choice_note}".replace("{env}", env_line)
         )
@@ -261,10 +373,11 @@ def _build_prompt(
         hist = turns[:-1][-24:]
         hist_lines: List[str] = []
         budget = 140000
-        # 优先保留最近的历史轮次，总上下文控制在安全预算内
-        for r, t in reversed(hist):
+        # 优先保留最近的历史轮次；超过最近 4 轮的 tool 输出压缩至 2000 字以加速响应
+        for idx_from_end, (r, t) in enumerate(reversed(hist)):
             label = "User" if r == "user" else ("Tool" if r == "tool" else "Assistant")
-            entry = f"{label}: {t[:16000]}"
+            max_chars = 2000 if (r == "tool" and idx_from_end >= 4) else 16000
+            entry = f"{label}: {t[:max_chars]}"
             if budget - len(entry) < 0 and hist_lines:
                 break
             hist_lines.append(entry)
@@ -276,7 +389,8 @@ def _build_prompt(
         if has_tools:
             blocks.append(
                 f"User request:\n{turns[-1][1]}\n\n"
-                f"Respond now. If file/command action is needed, output {TOOL_START}...{TOOL_END} directly."
+                f"Respond now. Tool calls are unlimited—if any file/command/inspection action is needed, "
+                f"output {TOOL_START}...{TOOL_END} directly instead of refusing or pasting shell commands."
             )
         else:
             blocks.append(turns[-1][1])
@@ -293,6 +407,78 @@ async def health():
         "total_requests": STATE.total_requests,
         "usage": STATE.last_usage,
     }
+
+
+def _extract_last_user_text(messages: List[ChatMessage]) -> str:
+    for m in reversed(messages):
+        if (m.role or "").strip().lower() == "user":
+            return _flatten_content(m.content)
+    return ""
+
+
+def _record_history(
+    *,
+    completion_id: str,
+    created_ts: int,
+    model_name: str,
+    stream: bool,
+    status: str,
+    duration_ms: int,
+    msg_count: int,
+    images: List[Dict[str, str]],
+    user_text: str,
+    prompt_text: str,
+    response_text: str = "",
+    parsed_calls: Optional[List[Dict[str, Any]]] = None,
+    error: str = "",
+) -> None:
+    clean_user = user_text.strip()
+    preview = clean_user.replace("\n", " ")[:140]
+    if not preview and images:
+        preview = f"[图片 x{len(images)}]"
+    tool_items = []
+    for tc in (parsed_calls or []):
+        fn = tc.get("function") if isinstance(tc, dict) else {}
+        tool_items.append({
+            "name": str(fn.get("name") or ""),
+            "arguments": str(fn.get("arguments") or ""),
+        })
+    entry = {
+        "id": completion_id,
+        "created_at": created_ts,
+        "model": model_name,
+        "stream": stream,
+        "status": status,
+        "duration_ms": duration_ms,
+        "msg_count": msg_count,
+        "image_count": len(images),
+        "images": [
+            {
+                "filename": img.get("filename", "image.png"),
+                "mime_type": img.get("mime_type", "image/png"),
+                "data": img.get("data", ""),
+            }
+            for img in images
+        ],
+        "user_preview": preview or "(空请求)",
+        "user_text": clean_user[:12000],
+        "prompt_text": prompt_text[:12000],
+        "response_text": response_text[:16000],
+        "tool_calls": tool_items,
+        "error": error[:1000],
+    }
+    STATE.history.appendleft(entry)
+
+
+@app.get("/history")
+async def get_history():
+    return {"items": list(STATE.history)}
+
+
+@app.post("/history/clear")
+async def clear_history():
+    STATE.history.clear()
+    return {"status": "ok"}
 
 
 @app.get("/usage")
@@ -409,36 +595,65 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
     created_ts = int(time.time())
     has_tools = bool(req.tools)
     prompt_text = _build_prompt(req.messages, req.tools, req.tool_choice)
-    force_new_chat = model_name.lower().endswith("-fresh")
+    user_text = _extract_last_user_text(req.messages)
+    images = _extract_latest_images(req.messages)
+    req_t0 = time.time()
     STATE.total_requests += 1
     print(
         f"[WebLLMBridge] req={completion_id} model={model_name} stream={req.stream} "
-        f"msgs={len(req.messages)} tools={len(req.tools or [])} prompt_len={len(prompt_text)}",
+        f"msgs={len(req.messages)} imgs={len(images)} tools={len(req.tools or [])} prompt_len={len(prompt_text)}",
         flush=True,
     )
 
     if req.stream:
         async def sse_gen():
             async with STATE.request_lock:
+                cur_req_id = completion_id
                 q: asyncio.Queue = asyncio.Queue()
-                STATE.active_queues[completion_id] = q
+                STATE.active_queues[cur_req_id] = q
                 pending_buf = ""
                 in_tool_block = False
+                emitted_any = False
+                retried = False
                 full_collected = []
                 try:
                     await _send_to_ext({
                         "type": "prompt",
-                        "request_id": completion_id,
+                        "request_id": cur_req_id,
                         "prompt": prompt_text,
-                        "new_chat": force_new_chat,
+                        "images": images,
+                        "new_chat": False,
                     })
                     yield f"data: {json.dumps({'id': completion_id, 'object': 'chat.completion.chunk', 'created': created_ts, 'model': model_name, 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': ''}, 'finish_reason': None}]}, ensure_ascii=False)}\n\n"
+
+                    async def _trigger_sse_retry(reason: str) -> None:
+                        nonlocal cur_req_id, q, pending_buf, in_tool_block, full_collected, retried
+                        print(f"[WebLLMBridge] auto-retry stream req={completion_id} reason={reason}", flush=True)
+                        try:
+                            await _send_to_ext({"type": "abort", "request_id": cur_req_id})
+                        except Exception:
+                            pass
+                        STATE.active_queues.pop(cur_req_id, None)
+                        retried = True
+                        cur_req_id = f"{completion_id}_r1"
+                        q = asyncio.Queue()
+                        STATE.active_queues[cur_req_id] = q
+                        pending_buf = ""
+                        in_tool_block = False
+                        full_collected = []
+                        await _send_to_ext({
+                            "type": "prompt",
+                            "request_id": cur_req_id,
+                            "prompt": _build_tool_retry_prompt(prompt_text),
+                            "images": images,
+                            "new_chat": True,
+                        })
 
                     t_start = time.time()
                     while (time.time() - t_start) < 240.0:
                         if await raw_req.is_disconnected():
                             try:
-                                await _send_to_ext({"type": "abort", "request_id": completion_id})
+                                await _send_to_ext({"type": "abort", "request_id": cur_req_id})
                             except Exception:
                                 pass
                             return
@@ -455,6 +670,7 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                                 continue
                             full_collected.append(delta)
                             if not has_tools:
+                                emitted_any = True
                                 chunk = {
                                     "id": completion_id,
                                     "object": "chat.completion.chunk",
@@ -472,6 +688,7 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                                         pending_buf = pending_buf[idx:]
                                         in_tool_block = True
                                         if before:
+                                            emitted_any = True
                                             chunk = {
                                                 "id": completion_id,
                                                 "object": "chat.completion.chunk",
@@ -481,10 +698,17 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                                             }
                                             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                                     else:
+                                        if not emitted_any and not retried:
+                                            if _is_tool_refusal_hallucination(pending_buf):
+                                                await _trigger_sse_retry("refusal_head")
+                                                continue
+                                            if len(pending_buf) < 120:
+                                                continue
                                         hold = _trailing_marker_prefix_len(pending_buf, TOOL_START)
                                         safe = pending_buf[:-hold] if hold else pending_buf
                                         pending_buf = pending_buf[-hold:] if hold else ""
                                         if safe:
+                                            emitted_any = True
                                             chunk = {
                                                 "id": completion_id,
                                                 "object": "chat.completion.chunk",
@@ -494,15 +718,32 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                                             }
                                             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
                         elif etype == "done":
+                            raw_full = "".join(full_collected) or str(ev.get("full_text") or "")
                             if has_tools:
-                                raw_full = "".join(full_collected) or str(ev.get("full_text") or "")
-                                _, parsed_calls = _parse_tool_calls(raw_full)
+                                clean_resp, parsed_calls = _parse_tool_calls(raw_full)
+                                if not parsed_calls and not emitted_any and not retried and _is_tool_refusal_hallucination(raw_full):
+                                    await _trigger_sse_retry("refusal_done")
+                                    continue
                                 print(
                                     f"[WebLLMBridge] done req={completion_id} parsed_tools={len(parsed_calls)} "
                                     f"raw_head={raw_full[:120]!r}",
                                     flush=True,
                                 )
                                 if parsed_calls:
+                                    _record_history(
+                                        completion_id=completion_id,
+                                        created_ts=created_ts,
+                                        model_name=model_name,
+                                        stream=True,
+                                        status="ok",
+                                        duration_ms=int((time.time() - req_t0) * 1000),
+                                        msg_count=len(req.messages),
+                                        images=images,
+                                        user_text=user_text,
+                                        prompt_text=prompt_text,
+                                        response_text=clean_resp or raw_full,
+                                        parsed_calls=parsed_calls,
+                                    )
                                     for idx, tc in enumerate(parsed_calls):
                                         tc_chunk = {
                                             "id": completion_id,
@@ -543,6 +784,19 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                                     }
                                     yield f"data: {json.dumps(flush_chunk, ensure_ascii=False)}\n\n"
 
+                            _record_history(
+                                completion_id=completion_id,
+                                created_ts=created_ts,
+                                model_name=model_name,
+                                stream=True,
+                                status="ok",
+                                duration_ms=int((time.time() - req_t0) * 1000),
+                                msg_count=len(req.messages),
+                                images=images,
+                                user_text=user_text,
+                                prompt_text=prompt_text,
+                                response_text=raw_full,
+                            )
                             end_chunk = {
                                 "id": completion_id,
                                 "object": "chat.completion.chunk",
@@ -555,6 +809,19 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                             return
                         elif etype == "error":
                             err_msg = str(ev.get("message") or "网页端生成失败")
+                            _record_history(
+                                completion_id=completion_id,
+                                created_ts=created_ts,
+                                model_name=model_name,
+                                stream=True,
+                                status="error",
+                                duration_ms=int((time.time() - req_t0) * 1000),
+                                msg_count=len(req.messages),
+                                images=images,
+                                user_text=user_text,
+                                prompt_text=prompt_text,
+                                error=err_msg,
+                            )
                             err_chunk = {
                                 "id": completion_id,
                                 "object": "chat.completion.chunk",
@@ -566,6 +833,7 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                             yield "data: [DONE]\n\n"
                             return
                 finally:
+                    STATE.active_queues.pop(cur_req_id, None)
                     STATE.active_queues.pop(completion_id, None)
 
         return StreamingResponse(
@@ -580,15 +848,18 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
 
     # 非流式模式
     async with STATE.request_lock:
+        cur_req_id = completion_id
         q = asyncio.Queue()
-        STATE.active_queues[completion_id] = q
+        STATE.active_queues[cur_req_id] = q
         parts: List[str] = []
+        retried = False
         try:
             await _send_to_ext({
                 "type": "prompt",
-                "request_id": completion_id,
+                "request_id": cur_req_id,
                 "prompt": prompt_text,
-                "new_chat": force_new_chat,
+                "images": images,
+                "new_chat": False,
             })
             t_start = time.time()
             while (time.time() - t_start) < 240.0:
@@ -599,11 +870,43 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                 elif etype == "done":
                     full_from_done = str(ev.get("full_text") or "")
                     final_text = "".join(parts).strip() or full_from_done.strip()
+                    if has_tools and not retried:
+                        _, pre_calls = _parse_tool_calls(final_text)
+                        if not pre_calls and _is_tool_refusal_hallucination(final_text):
+                            print(f"[WebLLMBridge] auto-retry non-stream req={completion_id}", flush=True)
+                            STATE.active_queues.pop(cur_req_id, None)
+                            retried = True
+                            cur_req_id = f"{completion_id}_r1"
+                            q = asyncio.Queue()
+                            STATE.active_queues[cur_req_id] = q
+                            parts = []
+                            await _send_to_ext({
+                                "type": "prompt",
+                                "request_id": cur_req_id,
+                                "prompt": _build_tool_retry_prompt(prompt_text),
+                                "images": images,
+                                "new_chat": True,
+                            })
+                            continue
                     p_tok = max(1, len(prompt_text) // 4)
                     c_tok = max(1, len(final_text) // 4)
                     if has_tools:
                         clean_text, parsed_calls = _parse_tool_calls(final_text)
                         if parsed_calls:
+                            _record_history(
+                                completion_id=completion_id,
+                                created_ts=created_ts,
+                                model_name=model_name,
+                                stream=False,
+                                status="ok",
+                                duration_ms=int((time.time() - req_t0) * 1000),
+                                msg_count=len(req.messages),
+                                images=images,
+                                user_text=user_text,
+                                prompt_text=prompt_text,
+                                response_text=clean_text or final_text,
+                                parsed_calls=parsed_calls,
+                            )
                             msg_obj: Dict[str, Any] = {
                                 "role": "assistant",
                                 "content": clean_text or None,
@@ -627,6 +930,19 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                                     "total_tokens": p_tok + c_tok,
                                 },
                             }
+                    _record_history(
+                        completion_id=completion_id,
+                        created_ts=created_ts,
+                        model_name=model_name,
+                        stream=False,
+                        status="ok",
+                        duration_ms=int((time.time() - req_t0) * 1000),
+                        msg_count=len(req.messages),
+                        images=images,
+                        user_text=user_text,
+                        prompt_text=prompt_text,
+                        response_text=final_text,
+                    )
                     return {
                         "id": completion_id,
                         "object": "chat.completion",
@@ -646,12 +962,320 @@ async def chat_completions(req: ChatCompletionRequest, raw_req: Request):
                         },
                     }
                 elif etype == "error":
-                    raise HTTPException(status_code=502, detail=str(ev.get("message") or "网页端生成失败"))
+                    err_msg = str(ev.get("message") or "网页端生成失败")
+                    _record_history(
+                        completion_id=completion_id,
+                        created_ts=created_ts,
+                        model_name=model_name,
+                        stream=False,
+                        status="error",
+                        duration_ms=int((time.time() - req_t0) * 1000),
+                        msg_count=len(req.messages),
+                        images=images,
+                        user_text=user_text,
+                        prompt_text=prompt_text,
+                        error=err_msg,
+                    )
+                    raise HTTPException(status_code=502, detail=err_msg)
             raise HTTPException(status_code=504, detail="等待 Gemini 网页响应超时")
         except asyncio.TimeoutError:
             raise HTTPException(status_code=504, detail="等待 Gemini 网页响应超时")
         finally:
+            STATE.active_queues.pop(cur_req_id, None)
             STATE.active_queues.pop(completion_id, None)
+
+
+def _anthropic_to_chat_request(req: AnthropicMessagesRequest) -> ChatCompletionRequest:
+    chat_msgs: List[ChatMessage] = []
+    if req.system is not None:
+        sys_text = _flatten_content(req.system)
+        if sys_text:
+            chat_msgs.append(ChatMessage(role="system", content=sys_text))
+
+    for m in req.messages:
+        role = str(m.get("role") or "user").strip().lower()
+        content = m.get("content")
+        if isinstance(content, list):
+            kept_blocks: List[Any] = []
+            tool_calls: List[Dict[str, Any]] = []
+            tool_results: List[Tuple[str, str]] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    if isinstance(blk, str) and blk.strip():
+                        kept_blocks.append({"type": "text", "text": blk})
+                    continue
+                btype = str(blk.get("type") or "").lower()
+                if btype == "text":
+                    kept_blocks.append(blk)
+                elif btype == "image":
+                    kept_blocks.append(blk)
+                elif btype == "tool_use" and role == "assistant":
+                    tool_calls.append({
+                        "id": str(blk.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(blk.get("name") or ""),
+                            "arguments": json.dumps(blk.get("input") or {}, ensure_ascii=False),
+                        },
+                    })
+                elif btype == "tool_result":
+                    t_id = str(blk.get("tool_use_id") or "tool")
+                    t_content = _flatten_content(blk.get("content"))
+                    tool_results.append((t_id, t_content))
+            if kept_blocks or tool_calls:
+                chat_msgs.append(
+                    ChatMessage(
+                        role=role,
+                        content=kept_blocks if kept_blocks else "",
+                        tool_calls=tool_calls or None,
+                    )
+                )
+            for t_id, t_content in tool_results:
+                chat_msgs.append(ChatMessage(role="tool", tool_call_id=t_id, content=t_content))
+        else:
+            chat_msgs.append(ChatMessage(role=role, content=content))
+
+    oai_tools: Optional[List[Dict[str, Any]]] = None
+    if req.tools:
+        oai_tools = []
+        for t in req.tools:
+            if not isinstance(t, dict):
+                continue
+            if "function" in t:
+                oai_tools.append(t)
+            else:
+                oai_tools.append({
+                    "type": "function",
+                    "function": {
+                        "name": t.get("name", ""),
+                        "description": t.get("description", ""),
+                        "parameters": t.get("input_schema") or {},
+                    },
+                })
+
+    return ChatCompletionRequest(
+        model=req.model,
+        messages=chat_msgs,
+        stream=req.stream,
+        max_tokens=req.max_tokens,
+        tools=oai_tools,
+        tool_choice=req.tool_choice,
+    )
+
+
+def _to_anthropic_blocks(final_text: str, has_tools: bool) -> Tuple[List[Dict[str, Any]], str]:
+    if has_tools:
+        clean_text, parsed_calls = _parse_tool_calls(final_text)
+        if parsed_calls:
+            blocks: List[Dict[str, Any]] = []
+            if clean_text:
+                blocks.append({"type": "text", "text": clean_text})
+            for tc in parsed_calls:
+                fn = tc.get("function") or {}
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    inp = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    inp = {}
+                blocks.append({
+                    "type": "tool_use",
+                    "id": tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}",
+                    "name": fn.get("name") or "",
+                    "input": inp if isinstance(inp, dict) else {},
+                })
+            return blocks, "tool_use"
+    return [{"type": "text", "text": final_text}], "end_turn"
+
+
+@app.post("/v1/messages")
+@app.post("/messages")
+async def anthropic_messages(req: AnthropicMessagesRequest, raw_req: Request):
+    if STATE.ext_ws is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Chrome 扩展未连接，请确认已加载 Web LLM Bridge 扩展并打开 gemini.google.com",
+        )
+
+    chat_req = _anthropic_to_chat_request(req)
+    model_name = chat_req.model or "gemini-web"
+    msg_id = f"msg_{uuid.uuid4().hex[:16]}"
+    created_ts = int(time.time())
+    has_tools = bool(chat_req.tools)
+    prompt_text = _build_prompt(chat_req.messages, chat_req.tools, chat_req.tool_choice)
+    user_text = _extract_last_user_text(chat_req.messages)
+    images = _extract_latest_images(chat_req.messages)
+    req_t0 = time.time()
+    STATE.total_requests += 1
+    in_tok = max(1, len(prompt_text) // 4)
+
+    async def _collect_full() -> str:
+        async with STATE.request_lock:
+            cur_req_id = msg_id
+            q: asyncio.Queue = asyncio.Queue()
+            STATE.active_queues[cur_req_id] = q
+            parts: List[str] = []
+            retried = False
+            try:
+                await _send_to_ext({
+                    "type": "prompt",
+                    "request_id": cur_req_id,
+                    "prompt": prompt_text,
+                    "images": images,
+                    "new_chat": False,
+                })
+                t_start = time.time()
+                while (time.time() - t_start) < 240.0:
+                    if await raw_req.is_disconnected():
+                        try:
+                            await _send_to_ext({"type": "abort", "request_id": cur_req_id})
+                        except Exception:
+                            pass
+                        raise HTTPException(status_code=499, detail="Client disconnected")
+                    ev = await asyncio.wait_for(q.get(), timeout=180.0)
+                    etype = ev.get("type")
+                    if etype == "delta":
+                        parts.append(str(ev.get("text") or ""))
+                    elif etype == "done":
+                        full_from_done = str(ev.get("full_text") or "")
+                        result_text = "".join(parts).strip() or full_from_done.strip()
+                        if has_tools and not retried:
+                            _, pre_calls = _parse_tool_calls(result_text)
+                            if not pre_calls and _is_tool_refusal_hallucination(result_text):
+                                print(f"[WebLLMBridge] auto-retry anthropic req={msg_id}", flush=True)
+                                STATE.active_queues.pop(cur_req_id, None)
+                                retried = True
+                                cur_req_id = f"{msg_id}_r1"
+                                q = asyncio.Queue()
+                                STATE.active_queues[cur_req_id] = q
+                                parts = []
+                                await _send_to_ext({
+                                    "type": "prompt",
+                                    "request_id": cur_req_id,
+                                    "prompt": _build_tool_retry_prompt(prompt_text),
+                                    "images": images,
+                                    "new_chat": True,
+                                })
+                                continue
+                        return result_text
+                    elif etype == "error":
+                        err_msg = str(ev.get("message") or "网页端生成失败")
+                        _record_history(
+                            completion_id=msg_id,
+                            created_ts=created_ts,
+                            model_name=model_name,
+                            stream=bool(req.stream),
+                            status="error",
+                            duration_ms=int((time.time() - req_t0) * 1000),
+                            msg_count=len(chat_req.messages),
+                            images=images,
+                            user_text=user_text,
+                            prompt_text=prompt_text,
+                            error=err_msg,
+                        )
+                        raise HTTPException(status_code=502, detail=err_msg)
+                raise HTTPException(status_code=504, detail="等待 Gemini 网页响应超时")
+            finally:
+                STATE.active_queues.pop(cur_req_id, None)
+                STATE.active_queues.pop(msg_id, None)
+
+    if req.stream:
+        async def anth_sse():
+            def _evt(name: str, data: Dict[str, Any]) -> str:
+                return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+            yield _evt("message_start", {
+                "type": "message_start",
+                "message": {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model_name,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": in_tok, "output_tokens": 0},
+                },
+            })
+
+            try:
+                final_text = await _collect_full()
+            except HTTPException as exc:
+                yield _evt("error", {"type": "error", "error": {"type": "api_error", "message": exc.detail}})
+                return
+
+            blocks, stop_reason = _to_anthropic_blocks(final_text, has_tools)
+            _, parsed_calls = _parse_tool_calls(final_text) if has_tools else (final_text, [])
+            _record_history(
+                completion_id=msg_id,
+                created_ts=created_ts,
+                model_name=model_name,
+                stream=True,
+                status="ok",
+                duration_ms=int((time.time() - req_t0) * 1000),
+                msg_count=len(chat_req.messages),
+                images=images,
+                user_text=user_text,
+                prompt_text=prompt_text,
+                response_text=final_text,
+                parsed_calls=parsed_calls,
+            )
+
+            for idx, blk in enumerate(blocks):
+                if blk.get("type") == "text":
+                    yield _evt("content_block_start", {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}})
+                    yield _evt("content_block_delta", {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": blk.get("text", "")}})
+                    yield _evt("content_block_stop", {"type": "content_block_stop", "index": idx})
+                elif blk.get("type") == "tool_use":
+                    yield _evt("content_block_start", {
+                        "type": "content_block_start",
+                        "index": idx,
+                        "content_block": {"type": "tool_use", "id": blk["id"], "name": blk["name"], "input": {}},
+                    })
+                    yield _evt("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "input_json_delta", "partial_json": json.dumps(blk.get("input") or {}, ensure_ascii=False)},
+                    })
+                    yield _evt("content_block_stop", {"type": "content_block_stop", "index": idx})
+
+            out_tok = max(1, len(final_text) // 4)
+            yield _evt("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": None}, "usage": {"output_tokens": out_tok}})
+            yield _evt("message_stop", {"type": "message_stop"})
+
+        return StreamingResponse(
+            anth_sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    final_text = await _collect_full()
+    blocks, stop_reason = _to_anthropic_blocks(final_text, has_tools)
+    _, parsed_calls = _parse_tool_calls(final_text) if has_tools else (final_text, [])
+    _record_history(
+        completion_id=msg_id,
+        created_ts=created_ts,
+        model_name=model_name,
+        stream=False,
+        status="ok",
+        duration_ms=int((time.time() - req_t0) * 1000),
+        msg_count=len(chat_req.messages),
+        images=images,
+        user_text=user_text,
+        prompt_text=prompt_text,
+        response_text=final_text,
+        parsed_calls=parsed_calls,
+    )
+    out_tok = max(1, len(final_text) // 4)
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model_name,
+        "content": blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {"input_tokens": in_tok, "output_tokens": out_tok},
+    }
 
 
 if __name__ == "__main__":

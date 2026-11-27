@@ -349,7 +349,43 @@ function extractFrameUpdate(line) {
   return null;
 }
 
-async function runDirectStream(requestId, promptText, newChat, retried = false) {
+async function uploadImageToGemini(img, signal) {
+  const b64 = String((img && img.data) || "");
+  if (!b64) {
+    throw new Error("图片数据为空");
+  }
+  const mimeType = String((img && img.mime_type) || "image/png");
+  const filename = String((img && img.filename) || "image.png");
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) {
+    bytes[i] = binStr.charCodeAt(i);
+  }
+  const blob = new Blob([bytes], { type: mimeType });
+  const form = new FormData();
+  form.append("file", blob, filename);
+
+  const resp = await fetch("https://content-push.googleapis.com/upload", {
+    method: "POST",
+    credentials: "include",
+    headers: {
+      "Push-ID": "feeds/mcudyrk2a4khkz",
+    },
+    body: form,
+    signal,
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    throw new Error(`图片上传失败 (HTTP ${resp.status}) ${errText.slice(0, 120)}`);
+  }
+  const uploadPath = (await resp.text()).trim();
+  if (!uploadPath) {
+    throw new Error("图片上传返回路径为空");
+  }
+  return [[uploadPath, 1], filename];
+}
+
+async function runDirectStream(requestId, promptText, newChat, retried = false, images = []) {
   if (activeAbortController) {
     try {
       activeAbortController.abort();
@@ -376,6 +412,15 @@ async function runDirectStream(requestId, promptText, newChat, retried = false) 
     await saveRollingCtx();
   }
 
+  let uploadedAttachments = null;
+  if (Array.isArray(images) && images.length > 0) {
+    uploadedAttachments = [];
+    for (const img of images) {
+      const ref = await uploadImageToGemini(img, controller.signal);
+      uploadedAttachments.push(ref);
+    }
+  }
+
   reqCounter += 100000;
   const params = new URLSearchParams({
     bl: tokens.bl,
@@ -384,8 +429,11 @@ async function runDirectStream(requestId, promptText, newChat, retried = false) 
   });
   if (tokens.sid) params.set("f.sid", tokens.sid);
 
+  const messagePayload = uploadedAttachments
+    ? [promptText, 0, null, uploadedAttachments]
+    : [promptText];
   const innerPayload = JSON.stringify([
-    [promptText],
+    messagePayload,
     null,
     [rollingCtx.cid || "", rollingCtx.rid || "", rollingCtx.rcid || ""],
   ]);
@@ -410,7 +458,7 @@ async function runDirectStream(requestId, promptText, newChat, retried = false) 
 
   if ((resp.status === 401 || resp.status === 403 || resp.status === 400) && !retried) {
     cachedTokens = null;
-    return await runDirectStream(requestId, promptText, true, true);
+    return await runDirectStream(requestId, promptText, true, true, images);
   }
   if (!resp.ok || !resp.body) {
     throw new Error(`Gemini StreamGenerate 请求失败 (HTTP ${resp.status})`);
@@ -559,7 +607,13 @@ function connectWs() {
       totalRequests += 1;
       lastError = "";
       try {
-        await runDirectStream(msg.request_id, msg.prompt, Boolean(msg.new_chat), false);
+        await runDirectStream(
+          msg.request_id,
+          msg.prompt,
+          Boolean(msg.new_chat),
+          false,
+          Array.isArray(msg.images) ? msg.images : []
+        );
       } catch (err) {
         if (err && err.name === "AbortError") {
           return;

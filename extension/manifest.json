@@ -6,6 +6,7 @@
   "permissions": ["storage", "alarms", "declarativeNetRequest"],
   "host_permissions": [
     "https://gemini.google.com/*",
+    "https://content-push.googleapis.com/*",
     "http://127.0.0.1:8799/*"
   ],
   "declarative_net_request": {

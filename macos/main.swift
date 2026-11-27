@@ -75,6 +75,62 @@ struct BridgeHealth: Decodable {
     }
 }
 
+struct BridgeHistoryImage: Decodable, Identifiable {
+    var id: String { filename + "_" + String(data.prefix(16)) }
+    let filename: String
+    let mime_type: String
+    let data: String
+
+    var nsImage: NSImage? {
+        guard let raw = Data(base64Encoded: data) else { return nil }
+        return NSImage(data: raw)
+    }
+}
+
+struct BridgeHistoryToolCall: Decodable, Identifiable {
+    var id: String { name + "_" + arguments }
+    let name: String
+    let arguments: String
+}
+
+struct BridgeHistoryItem: Decodable, Identifiable {
+    let id: String
+    let created_at: Double
+    let model: String
+    let stream: Bool
+    let status: String
+    let duration_ms: Int
+    let msg_count: Int
+    let image_count: Int
+    let images: [BridgeHistoryImage]
+    let user_preview: String
+    let user_text: String
+    let prompt_text: String
+    let response_text: String
+    let tool_calls: [BridgeHistoryToolCall]
+    let error: String
+
+    var formattedTime: String {
+        let date = Date(timeIntervalSince1970: created_at)
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "HH:mm:ss"
+        return fmt.string(from: date)
+    }
+
+    var formattedFullTime: String {
+        let date = Date(timeIntervalSince1970: created_at)
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_CN")
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return fmt.string(from: date)
+    }
+}
+
+struct BridgeHistoryResponse: Decodable {
+    let items: [BridgeHistoryItem]
+}
+
 enum BridgePhase {
     case stopped
     case waitingExtension
@@ -118,6 +174,8 @@ final class BridgeController: ObservableObject {
     @Published var lastError: String? = nil
     @Published var launchAtLogin: Bool = false
     @Published var copiedToast: Bool = false
+    @Published var historyItems: [BridgeHistoryItem] = []
+    @Published var historyLoading: Bool = false
 
     let port: Int = 8799
     var apiBaseURL: String { "http://127.0.0.1:\(port)/v1" }
@@ -399,6 +457,35 @@ final class BridgeController: ObservableObject {
         }
     }
 
+    func refreshHistory() {
+        guard !historyLoading else { return }
+        historyLoading = true
+        Task {
+            defer { historyLoading = false }
+            guard let url = URL(string: "http://127.0.0.1:\(port)/history") else { return }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 5.0
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let decoded = try? JSONDecoder().decode(BridgeHistoryResponse.self, from: data) {
+                self.historyItems = decoded.items
+            }
+        }
+    }
+
+    func clearHistory() {
+        Task {
+            guard let url = URL(string: "http://127.0.0.1:\(port)/history/clear") else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 5.0
+            if let (_, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                self.historyItems = []
+            }
+        }
+    }
+
     private func updateOffline() {
         let prevPhase = phase
         isRunning = false
@@ -465,6 +552,7 @@ struct QuotaBarRow: View {
 
 struct PopoverView: View {
     @ObservedObject var controller: BridgeController
+    var onOpenHistory: () -> Void
     var onQuit: () -> Void
 
     private let bgCanvas = Color(red: 0.965, green: 0.973, blue: 0.980) // #F6F8FA
@@ -719,16 +807,23 @@ struct PopoverView: View {
             }
 
             // Footer Utility Bar
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Button(action: { onOpenHistory() }) {
+                    Label("中转记录", systemImage: "clock.arrow.circlepath")
+                        .font(.system(size: 11))
+                        .foregroundColor(textSecondary)
+                }
+                .buttonStyle(.plain)
+
                 Button(action: { controller.openExtensionFolder() }) {
-                    Label("插件目录", systemImage: "folder")
+                    Label("插件", systemImage: "folder")
                         .font(.system(size: 11))
                         .foregroundColor(textSecondary)
                 }
                 .buttonStyle(.plain)
 
                 Button(action: { controller.openLogFile() }) {
-                    Label("运行日志", systemImage: "doc.text")
+                    Label("日志", systemImage: "doc.text")
                         .font(.system(size: 11))
                         .foregroundColor(textSecondary)
                 }
@@ -751,6 +846,361 @@ struct PopoverView: View {
     }
 }
 
+// MARK: - History Inspector Window
+
+struct HistoryWindowView: View {
+    @ObservedObject var controller: BridgeController
+    @State private var selectedId: String? = nil
+    @State private var showFullPrompt: Bool = false
+    @State private var copiedId: String? = nil
+
+    private let bgCanvas = Color(red: 0.965, green: 0.973, blue: 0.980) // #F6F8FA
+    private let cardBorder = Color(red: 0.886, green: 0.910, blue: 0.941) // #E2E8F0
+    private let textPrimary = Color(red: 0.122, green: 0.137, blue: 0.157) // #1F2328
+    private let textSecondary = Color(red: 0.396, green: 0.427, blue: 0.463) // #656D76
+    private let accentBlue = Color(red: 0.035, green: 0.412, blue: 0.855) // #0969DA
+
+    private var selectedItem: BridgeHistoryItem? {
+        if let sid = selectedId, let found = controller.historyItems.first(where: { $0.id == sid }) {
+            return found
+        }
+        return controller.historyItems.first
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top Toolbar
+            HStack(spacing: 10) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(accentBlue)
+                Text("中转会话记录")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(textPrimary)
+                Text("最近 \(controller.historyItems.count) 条")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.white)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(cardBorder, lineWidth: 1))
+
+                Spacer()
+
+                Button(action: { controller.refreshHistory() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11))
+                        Text("刷新")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white)
+                    .foregroundColor(textPrimary)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(cardBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    controller.clearHistory()
+                    selectedId = nil
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                        Text("清空")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.white)
+                    .foregroundColor(Color(red: 0.78, green: 0.18, blue: 0.18))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(cardBorder, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.white)
+            .overlay(Rectangle().frame(height: 1).foregroundColor(cardBorder), alignment: .bottom)
+
+            // Split Content
+            if controller.historyItems.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "tray")
+                        .font(.system(size: 28))
+                        .foregroundColor(textSecondary.opacity(0.6))
+                    Text("暂无中转会话记录")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(textPrimary)
+                    Text("当客户端通过 127.0.0.1:\(controller.port)/v1 发起请求后，将在此实时展示文本与图片明细。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(textSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(bgCanvas)
+            } else {
+                HStack(spacing: 0) {
+                    // Left List
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            ForEach(controller.historyItems) { item in
+                                let isSelected = selectedItem?.id == item.id
+                                Button(action: {
+                                    selectedId = item.id
+                                    showFullPrompt = false
+                                }) {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: 6) {
+                                            Circle()
+                                                .fill(item.status == "ok" ? Color(red: 0.13, green: 0.72, blue: 0.35) : Color(red: 0.85, green: 0.22, blue: 0.22))
+                                                .frame(width: 6.5, height: 6.5)
+                                            Text(item.formattedTime)
+                                                .font(.system(size: 11, design: .monospaced))
+                                                .foregroundColor(textSecondary)
+                                            Text(item.model)
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundColor(accentBlue)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(accentBlue.opacity(0.08))
+                                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                            Spacer()
+                                            if item.image_count > 0 {
+                                                HStack(spacing: 2) {
+                                                    Image(systemName: "photo")
+                                                        .font(.system(size: 9.5))
+                                                    Text("\(item.image_count)")
+                                                        .font(.system(size: 10, weight: .medium))
+                                                }
+                                                .foregroundColor(Color(red: 0.52, green: 0.32, blue: 0.82))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color(red: 0.52, green: 0.32, blue: 0.82).opacity(0.1))
+                                                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                            }
+                                        }
+                                        Text(item.user_preview)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundColor(textPrimary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        HStack(spacing: 8) {
+                                            Text("\(item.duration_ms) ms")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundColor(textSecondary)
+                                            if !item.tool_calls.isEmpty {
+                                                Text("工具 x\(item.tool_calls.count)")
+                                                    .font(.system(size: 10, weight: .medium))
+                                                    .foregroundColor(Color(red: 0.75, green: 0.45, blue: 0.05))
+                                            }
+                                            Spacer()
+                                            Text(item.stream ? "SSE" : "JSON")
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundColor(textSecondary.opacity(0.8))
+                                        }
+                                    }
+                                    .padding(9)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(isSelected ? Color.white : Color.white.opacity(0.65))
+                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(isSelected ? accentBlue : cardBorder, lineWidth: isSelected ? 1.5 : 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .frame(width: 268)
+                    .background(bgCanvas)
+                    .overlay(Rectangle().frame(width: 1).foregroundColor(cardBorder), alignment: .trailing)
+
+                    // Right Detail
+                    if let detail = selectedItem {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                // Meta card
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(detail.formattedFullTime)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(textSecondary)
+                                        Spacer()
+                                        Text(detail.status == "ok" ? "成功" : "失败")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundColor(detail.status == "ok" ? Color(red: 0.10, green: 0.50, blue: 0.22) : Color(red: 0.78, green: 0.18, blue: 0.18))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(detail.status == "ok" ? Color(red: 0.90, green: 0.97, blue: 0.92) : Color(red: 0.99, green: 0.92, blue: 0.92))
+                                            .clipShape(Capsule())
+                                    }
+                                    HStack(spacing: 14) {
+                                        Text("模型: \(detail.model)")
+                                        Text("消息轮次: \(detail.msg_count)")
+                                        Text("耗时: \(detail.duration_ms) ms")
+                                        Text(detail.stream ? "流式 SSE" : "非流式")
+                                    }
+                                    .font(.system(size: 11))
+                                    .foregroundColor(textSecondary)
+                                }
+                                .padding(11)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(cardBorder, lineWidth: 1))
+
+                                // Error banner
+                                if !detail.error.isEmpty {
+                                    Text(detail.error)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Color(red: 0.78, green: 0.18, blue: 0.18))
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(Color(red: 0.99, green: 0.94, blue: 0.94))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(red: 0.95, green: 0.80, blue: 0.80), lineWidth: 1))
+                                }
+
+                                // Images
+                                if !detail.images.isEmpty {
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("附带图片 (\(detail.images.count))")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(textPrimary)
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 10) {
+                                                ForEach(detail.images) { img in
+                                                    VStack(alignment: .leading, spacing: 4) {
+                                                        if let nsImg = img.nsImage {
+                                                            Image(nsImage: nsImg)
+                                                                .resizable()
+                                                                .aspectRatio(contentMode: .fit)
+                                                                .frame(maxWidth: 200, maxHeight: 150)
+                                                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(cardBorder, lineWidth: 1))
+                                                        }
+                                                        Text("\(img.filename) · \(img.mime_type)")
+                                                            .font(.system(size: 10))
+                                                            .foregroundColor(textSecondary)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(11)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(cardBorder, lineWidth: 1))
+                                }
+
+                                // Request Text / Prompt
+                                VStack(alignment: .leading, spacing: 7) {
+                                    HStack {
+                                        Text(showFullPrompt ? "完整组装 Prompt" : "用户输入内容")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(textPrimary)
+                                        Spacer()
+                                        Button(action: { showFullPrompt.toggle() }) {
+                                            Text(showFullPrompt ? "切回用户输入" : "查看完整 Prompt")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundColor(accentBlue)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    Text(showFullPrompt ? detail.prompt_text : (detail.user_text.isEmpty ? "(无文本内容)" : detail.user_text))
+                                        .font(.system(size: 11.5, design: showFullPrompt ? .monospaced : .default))
+                                        .foregroundColor(textPrimary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .padding(11)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(cardBorder, lineWidth: 1))
+
+                                // Tool Calls
+                                if !detail.tool_calls.isEmpty {
+                                    VStack(alignment: .leading, spacing: 7) {
+                                        Text("工具调用 (\(detail.tool_calls.count))")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundColor(textPrimary)
+                                        ForEach(detail.tool_calls) { tc in
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(tc.name)
+                                                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                                    .foregroundColor(accentBlue)
+                                                Text(tc.arguments)
+                                                    .font(.system(size: 11, design: .monospaced))
+                                                    .foregroundColor(textSecondary)
+                                                    .textSelection(.enabled)
+                                            }
+                                            .padding(8)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(bgCanvas)
+                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                        }
+                                    }
+                                    .padding(11)
+                                    .background(Color.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(cardBorder, lineWidth: 1))
+                                }
+
+                                // Response Text
+                                if !detail.response_text.isEmpty {
+                                    VStack(alignment: .leading, spacing: 7) {
+                                        HStack {
+                                            Text("模型回复内容")
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundColor(textPrimary)
+                                            Spacer()
+                                            Button(action: {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(detail.response_text, forType: .string)
+                                                copiedId = detail.id
+                                            }) {
+                                                Text(copiedId == detail.id ? "已复制" : "复制回复")
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundColor(accentBlue)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                        Text(detail.response_text)
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(textPrimary)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .padding(11)
+                                    .background(Color.white)
+                                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(cardBorder, lineWidth: 1))
+                                }
+                            }
+                            .padding(14)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(bgCanvas)
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 740, minHeight: 500)
+        .background(bgCanvas)
+        .preferredColorScheme(.light)
+        .onAppear {
+            controller.refreshHistory()
+        }
+    }
+}
+
 // MARK: - AppDelegate & StatusBar
 
 @MainActor
@@ -758,6 +1208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let instanceLock = InstanceLock()
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
+    private var historyWindow: NSWindow?
     private var controller: BridgeController!
     private var eventMonitor: Any?
 
@@ -782,9 +1233,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.updateStatusIcon(phase: phase)
         }
 
-        let contentView = PopoverView(controller: controller) { [weak self] in
-            self?.quitApp()
-        }
+        let contentView = PopoverView(
+            controller: controller,
+            onOpenHistory: { [weak self] in
+                self?.openHistoryWindow()
+            },
+            onQuit: { [weak self] in
+                self?.quitApp()
+            }
+        )
         let hosting = NSHostingController(rootView: contentView)
         if #available(macOS 13.0, *) {
             hosting.sizingOptions = [.preferredContentSize]
@@ -882,6 +1339,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
         }
+    }
+
+    private func openHistoryWindow() {
+        popover.performClose(nil)
+        if historyWindow == nil {
+            let view = HistoryWindowView(controller: controller)
+            let hosting = NSHostingController(rootView: view)
+            let win = NSWindow(contentViewController: hosting)
+            win.title = "Web LLM Bridge · 中转会话记录"
+            win.setContentSize(NSSize(width: 820, height: 560))
+            win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            win.center()
+            win.isReleasedWhenClosed = false
+            historyWindow = win
+        }
+        controller.refreshHistory()
+        NSApp.activate(ignoringOtherApps: true)
+        historyWindow?.makeKeyAndOrderFront(nil)
     }
 
     private func quitApp() {
