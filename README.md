@@ -16,6 +16,19 @@
 - **200K 上下文元数据声明**：`/v1/models` 返回 `context_length: 200000` 与 `max_model_len: 200000`，兼容客户端前置校验。
 - **macOS 菜单栏客户端（可选）**：原生 SwiftUI 菜单栏应用，支持一键启停服务、查看连接状态、复制扩展路径与开机自启。
 
+## 运行截图
+
+<table>
+  <tr>
+    <td align="center"><b>macOS 菜单栏客户端</b></td>
+    <td align="center"><b>Chrome MV3 扩展弹窗</b></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/macos-menubar.jpg" width="320" alt="macOS 菜单栏客户端" /></td>
+    <td align="center"><img src="docs/screenshots/chrome-extension.png" width="320" alt="Chrome MV3 扩展弹窗" /></td>
+  </tr>
+</table>
+
 ## 目录结构
 
 ```text
